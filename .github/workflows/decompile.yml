@@ -26,11 +26,14 @@ jobs:
     steps:
       - name: Pengaman
         env:
-          PRIVATE: ${{ github.event.repository.private }}
           OWNED: ${{ inputs.owned }}
+          PASS: ${{ secrets.ZIP_PASSWORD }}
         run: |
-          [ "$PRIVATE" = "true" ] || { echo "::error::Repo wajib private"; exit 1; }
+          # Samarkan link dari log. Jangan taruh inputs.source di env: env dicetak apa adanya
+          LINK=$(jq -r '.inputs.source // ""' "$GITHUB_EVENT_PATH")
+          [ -z "$LINK" ] || echo "::add-mask::$LINK"
           [ "$OWNED" = "true" ] || { echo "::error::Centang konfirmasi izin"; exit 1; }
+          [ ${#PASS} -ge 12 ] || { echo "::error::Buat secret ZIP_PASSWORD minimal 12 karakter"; exit 1; }
       - uses: actions/checkout@v5
         with: { lfs: true }
       - uses: actions/setup-python@v6
@@ -41,11 +44,13 @@ jobs:
         with: { distribution: temurin, java-version: "21" }
       - name: Ambil game
         env:
-          SRC: ${{ inputs.source }}
           SECRET_URL: ${{ secrets.GAME_URL }}
         run: |
+          # Log repo publik bisa dibaca orang lain: simpan detail ke file, bukan ke layar
+          exec 3>&1 >>run.log 2>&1
+          SRC=$(jq -r '.inputs.source // ""' "$GITHUB_EVENT_PATH")
           SRC="${SRC:-$SECRET_URL}"
-          [ -n "$SRC" ] || { echo "::error::Isi source atau secret GAME_URL"; exit 1; }
+          [ -n "$SRC" ] || { echo "::error::Isi kolom source" >&3; exit 1; }
           mkdir -p game
           case "$SRC" in
             https://drive.google.com/drive/*folders/*)
@@ -62,21 +67,35 @@ jobs:
               if [ -d "$SRC" ]; then cp -r -- "$SRC"/. game/; exit 0; fi
               cp -- "$SRC" input.bin ;;
           esac
-          7z t -p input.bin >/dev/null || { echo "::error::Bukan arsip zip/7z/rar yang valid. Cek akses link Drive."; exit 1; }
+          7z t -p input.bin >/dev/null || { echo "::error::Bukan arsip zip/7z/rar yang valid. Cek akses link Drive." >&3; exit 1; }
           SIZE=$(7z l -slt -p input.bin | awk '/^Size = /{s+=$3} END{printf "%d", s}')
           FREE=$(df -B1 --output=avail . | tail -1)
-          [ "$SIZE" -lt $((FREE - 3000000000)) ] || { echo "::error::Game terlalu besar untuk disk runner"; exit 1; }
+          [ "$SIZE" -lt $((FREE - 3000000000)) ] || { echo "::error::Game terlalu besar untuk disk runner" >&3; exit 1; }
           7z x -y -p -ogame input.bin >/dev/null
+
           rm input.bin
       - name: Dekompilasi
         env:
           GH_TOKEN: ${{ github.token }}
           NATIVE: ${{ inputs.native }}
           SCAN_ONLY: ${{ inputs.scan_only }}
-        run: python scripts/decompile.py game output
-      - uses: actions/upload-artifact@v5
+        run: |
+          unset GITHUB_STEP_SUMMARY
+          python scripts/decompile.py game output >>run.log 2>&1 ||
+            { echo "::error::Ada yang gagal. Buka hasil.7z, lihat laporan.txt dan run.log"; exit 1; }
+      - name: Kunci hasil
+        id: kunci
         if: always()
+        env:
+          PASS: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          [ ${#PASS} -ge 12 ] || exit 1
+          mkdir -p output
+          [ ! -f run.log ] || mv run.log output/
+          7z a -t7z -mhe=on -p"$PASS" hasil.7z ./output/. >/dev/null
+      - uses: actions/upload-artifact@v5
+        if: always() && steps.kunci.outcome == 'success'
         with:
           name: hasil-dekompilasi
-          path: output/
-          retention-days: 3
+          path: hasil.7z
+          retention-days: 1
