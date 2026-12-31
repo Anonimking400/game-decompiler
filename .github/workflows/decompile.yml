@@ -1,0 +1,82 @@
+name: Decompile Game
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Link Google Drive / link langsung / path repo (kosong = secret GAME_URL)"
+        required: false
+      native:
+        description: "Analisis native dengan Ghidra (lambat)"
+        type: boolean
+        default: false
+      scan_only:
+        description: "Hanya scan (cek engine dan daftar file)"
+        type: boolean
+        default: false
+      owned:
+        description: "Saya pemilik game ini / punya izin"
+        type: boolean
+        required: true
+permissions:
+  contents: read
+jobs:
+  decompile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Pengaman
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          OWNED: ${{ inputs.owned }}
+        run: |
+          [ "$PRIVATE" = "true" ] || { echo "::error::Repo wajib private"; exit 1; }
+          [ "$OWNED" = "true" ] || { echo "::error::Centang konfirmasi izin"; exit 1; }
+      - uses: actions/checkout@v5
+        with: { lfs: true }
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: "8.0.x" }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "21" }
+      - name: Ambil game
+        env:
+          SRC: ${{ inputs.source }}
+          SECRET_URL: ${{ secrets.GAME_URL }}
+        run: |
+          SRC="${SRC:-$SECRET_URL}"
+          [ -n "$SRC" ] || { echo "::error::Isi source atau secret GAME_URL"; exit 1; }
+          mkdir -p game
+          case "$SRC" in
+            https://drive.google.com/drive/*folders/*)
+              pip install -q gdown==5.2.0
+              gdown --folder "$SRC" -O game
+              find game -type f \( -iname '*.zip' -o -iname '*.7z' -o -iname '*.rar' \) -print0 |
+                while IFS= read -r -d '' a; do 7z x -y -p -o"${a}_isi" "$a" >/dev/null; rm "$a"; done
+              exit 0 ;;
+            https://drive.google.com/*|https://drive.usercontent.google.com/*)
+              pip install -q gdown==5.2.0
+              gdown --fuzzy "$SRC" -O input.bin ;;
+            https://*) curl -fL --retry 3 -o input.bin "$SRC" ;;
+            *)
+              if [ -d "$SRC" ]; then cp -r -- "$SRC"/. game/; exit 0; fi
+              cp -- "$SRC" input.bin ;;
+          esac
+          7z t -p input.bin >/dev/null || { echo "::error::Bukan arsip zip/7z/rar yang valid. Cek akses link Drive."; exit 1; }
+          SIZE=$(7z l -slt -p input.bin | awk '/^Size = /{s+=$3} END{printf "%d", s}')
+          FREE=$(df -B1 --output=avail . | tail -1)
+          [ "$SIZE" -lt $((FREE - 3000000000)) ] || { echo "::error::Game terlalu besar untuk disk runner"; exit 1; }
+          7z x -y -p -ogame input.bin >/dev/null
+          rm input.bin
+      - name: Dekompilasi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE: ${{ inputs.native }}
+          SCAN_ONLY: ${{ inputs.scan_only }}
+        run: python scripts/decompile.py game output
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: hasil-dekompilasi
+          path: output/
+          retention-days: 3
